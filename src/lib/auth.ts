@@ -18,6 +18,10 @@ export interface SessionPayload {
   email: string;
   name: string;
   role: "ADMIN" | "CUSTOMER";
+  brideName?: string;
+  groomName?: string;
+  templateSlug?: string;
+  stateless?: boolean;
 }
 
 export async function hashPassword(password: string): Promise<string> {
@@ -45,6 +49,10 @@ export async function verifySessionToken(token: string): Promise<SessionPayload 
       email: String(payload.email),
       name: String(payload.name || ""),
       role: payload.role === "ADMIN" ? "ADMIN" : "CUSTOMER",
+      brideName: payload.brideName ? String(payload.brideName) : undefined,
+      groomName: payload.groomName ? String(payload.groomName) : undefined,
+      templateSlug: payload.templateSlug ? String(payload.templateSlug) : undefined,
+      stateless: payload.stateless === true,
     };
   } catch {
     return null;
@@ -58,29 +66,44 @@ export async function getSession(): Promise<SessionPayload | null> {
   const payload = await verifySessionToken(token);
   if (!payload) return null;
 
-  // Verify user still exists and is active
-  const user = await prisma.user.findUnique({
-    where: { id: payload.userId },
-    select: { id: true, email: true, name: true, role: true, isActive: true },
-  });
-  if (!user || !user.isActive) return null;
+  // If this session was created in zero-DB/Vercel mode, trust the signed JWT directly.
+  if (payload.stateless) {
+    return payload;
+  }
 
-  return {
-    userId: user.id,
-    email: user.email,
-    name: user.name,
-    role: user.role === "ADMIN" ? "ADMIN" : "CUSTOMER",
-  };
+  // Otherwise verify against the database; if DB is unavailable (e.g. serverless Vercel),
+  // gracefully fall back to the valid cryptographically signed JWT payload.
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: { id: true, email: true, name: true, role: true, isActive: true },
+    });
+    if (!user || !user.isActive) return null;
+
+    return {
+      userId: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role === "ADMIN" ? "ADMIN" : "CUSTOMER",
+    };
+  } catch {
+    return payload;
+  }
+}
+
+function shouldUseSecureCookie(): boolean {
+  if (process.env.VERCEL === "1") return true;
+  return (
+    process.env.NODE_ENV === "production" &&
+    (process.env.NEXT_PUBLIC_APP_URL || "").startsWith("https://")
+  );
 }
 
 export function attachSessionCookie(res: NextResponse, token: string): NextResponse {
-  const isHttpsProd =
-    process.env.NODE_ENV === "production" &&
-    (process.env.NEXT_PUBLIC_APP_URL || "").startsWith("https://");
   res.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: isHttpsProd,
+    secure: shouldUseSecureCookie(),
     path: "/",
     maxAge: 60 * 60 * 24 * 7, // 7 days
   });
@@ -88,13 +111,10 @@ export function attachSessionCookie(res: NextResponse, token: string): NextRespo
 }
 
 export function clearSessionCookie(res: NextResponse): NextResponse {
-  const isHttpsProd =
-    process.env.NODE_ENV === "production" &&
-    (process.env.NEXT_PUBLIC_APP_URL || "").startsWith("https://");
   res.cookies.set(SESSION_COOKIE_NAME, "", {
     httpOnly: true,
     sameSite: "lax",
-    secure: isHttpsProd,
+    secure: shouldUseSecureCookie(),
     path: "/",
     maxAge: 0,
   });

@@ -4,32 +4,54 @@ import { attachSessionCookie, createSessionToken } from "@/lib/auth";
 
 export async function POST() {
   try {
-    const demoUser = await prisma.user.findUnique({
-      where: { email: "mira@example.com" },
-    });
+    try {
+      const demoUser = await prisma.user.findUnique({
+        where: { email: "mira@example.com" },
+      });
 
-    if (!demoUser || !demoUser.isActive) {
-      return NextResponse.json(
-        { error: "Demo account is not available. Please sign up instead." },
-        { status: 404 }
-      );
+      if (demoUser && demoUser.isActive) {
+        const token = await createSessionToken({
+          userId: demoUser.id,
+          email: demoUser.email,
+          name: demoUser.name,
+          role: demoUser.role === "ADMIN" ? "ADMIN" : "CUSTOMER",
+        });
+
+        const res = NextResponse.json({
+          ok: true,
+          user: {
+            id: demoUser.id,
+            email: demoUser.email,
+            name: demoUser.name,
+            role: demoUser.role,
+          },
+        });
+        return attachSessionCookie(res, token);
+      }
+    } catch {
+      // Fall through to stateless demo session when DB is unavailable (Vercel)
     }
 
     const token = await createSessionToken({
-      userId: demoUser.id,
-      email: demoUser.email,
-      name: demoUser.name,
-      role: demoUser.role === "ADMIN" ? "ADMIN" : "CUSTOMER",
+      userId: "demo-mira-ishaan",
+      email: "mira@example.com",
+      name: "Mira & Ishaan",
+      role: "CUSTOMER",
+      brideName: "Mira Kapoor",
+      groomName: "Ishaan Malhotra",
+      templateSlug: "royal-lavender",
+      stateless: true,
     });
 
     const res = NextResponse.json({
       ok: true,
       user: {
-        id: demoUser.id,
-        email: demoUser.email,
-        name: demoUser.name,
-        role: demoUser.role,
+        id: "demo-mira-ishaan",
+        email: "mira@example.com",
+        name: "Mira & Ishaan",
+        role: "CUSTOMER",
       },
+      stateless: true,
     });
     return attachSessionCookie(res, token);
   } catch (err) {
