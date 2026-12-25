@@ -178,6 +178,32 @@ export function DashboardClient({
   const [toast, setToast] = useState<{ msg: string; type: "ok" | "err" } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const draftStorageKey = `vivaah_draft_${user.email.toLowerCase()}`;
+
+  // Helper to persist edits locally so changes survive refreshes even without a database
+  const saveLocalDraft = (next: DashboardInvitation) => {
+    try {
+      localStorage.setItem(draftStorageKey, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors (e.g. very large base64 images)
+    }
+  };
+
+  React.useEffect(() => {
+    try {
+      const saved = localStorage.getItem(draftStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<DashboardInvitation>;
+        if (parsed && parsed.id === initialInvitation.id && parsed.brideName) {
+          setInvite((prev) => ({ ...prev, ...parsed }));
+        }
+      }
+    } catch {
+      // Ignore malformed draft
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // New Event form
   const [newEvent, setNewEvent] = useState({
     title: "",
@@ -204,9 +230,11 @@ export function DashboardClient({
   const [csvText, setCsvText] = useState("");
   const [showCsv, setShowCsv] = useState(false);
 
-  // Gallery upload caption
+  // Gallery upload caption & upload indicators
   const [newCaption, setNewCaption] = useState("");
   const [uploadingAudio, setUploadingAudio] = useState(false);
+  const [uploadingHero, setUploadingHero] = useState(false);
+  const [uploadingGallery, setUploadingGallery] = useState(false);
 
   const notify = (msg: string, type: "ok" | "err" = "ok") => {
     setToast({ msg, type });
@@ -237,7 +265,16 @@ export function DashboardClient({
         notify(json.error || "Could not save changes", "err");
         return false;
       }
-      setInvite(json.invitation);
+      if (json.invitation) {
+        setInvite(json.invitation);
+        saveLocalDraft(json.invitation);
+      } else {
+        setInvite((prev) => {
+          const next = { ...prev, ...(json.patch || payload) } as DashboardInvitation;
+          saveLocalDraft(next);
+          return next;
+        });
+      }
       notify(message, "ok");
       return true;
     } catch {
@@ -291,29 +328,39 @@ export function DashboardClient({
   // Events CRUD
   const handleAddEvent = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch(`/api/invitations/${invite.id}/events`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(newEvent),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      notify(json.error || "Could not add event", "err");
-      return;
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(newEvent),
+      });
+      if (handleAuthError(res.status)) return;
+      const json = await res.json();
+      if (!res.ok) {
+        notify(json.error || "Could not add event", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = { ...prev, events: [...prev.events, json.event] };
+        saveLocalDraft(next);
+        return next;
+      });
+      setNewEvent({
+        title: "",
+        date: "",
+        startTime: "11:00 AM",
+        venueName: "",
+        address: "",
+        description: "",
+        mapsUrl: "",
+        dressCode: "",
+        imageUrl: "",
+      });
+      notify("Wedding event added!");
+    } catch {
+      notify("Network error while adding event", "err");
     }
-    setInvite((prev) => ({ ...prev, events: [...prev.events, json.event] }));
-    setNewEvent({
-      title: "",
-      date: "",
-      startTime: "11:00 AM",
-      venueName: "",
-      address: "",
-      description: "",
-      mapsUrl: "",
-      dressCode: "",
-      imageUrl: "",
-    });
-    notify("Wedding event added!");
   };
 
   const handleEventPhotoChange = async (eventId: string, file: File) => {
@@ -333,12 +380,16 @@ export function DashboardClient({
         notify(json.error || "Could not update event photo", "err");
         return;
       }
-      setInvite((prev) => ({
-        ...prev,
-        events: prev.events.map((ev) =>
-          ev.id === eventId ? { ...ev, imageUrl: uploaded.url } : ev
-        ),
-      }));
+      setInvite((prev) => {
+        const next = {
+          ...prev,
+          events: prev.events.map((ev) =>
+            ev.id === eventId ? { ...ev, imageUrl: uploaded.url } : ev
+          ),
+        };
+        saveLocalDraft(next);
+        return next;
+      });
       notify("Event photo updated!");
     } finally {
       setUploadingEventId(null);
@@ -346,128 +397,214 @@ export function DashboardClient({
   };
 
   const handleRemoveEventPhoto = async (eventId: string) => {
-    const res = await fetch(`/api/invitations/${invite.id}/events/${eventId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ imageUrl: null }),
-    });
-    if (handleAuthError(res.status)) return;
-    if (res.ok) {
-      setInvite((prev) => ({
-        ...prev,
-        events: prev.events.map((ev) =>
-          ev.id === eventId ? { ...ev, imageUrl: null } : ev
-        ),
-      }));
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/events/${eventId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ imageUrl: null }),
+      });
+      if (handleAuthError(res.status)) return;
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        notify(json.error || "Could not remove event photo", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = {
+          ...prev,
+          events: prev.events.map((ev) =>
+            ev.id === eventId ? { ...ev, imageUrl: null } : ev
+          ),
+        };
+        saveLocalDraft(next);
+        return next;
+      });
       notify("Event photo removed");
+    } catch {
+      notify("Network error while removing event photo", "err");
     }
   };
 
   const handleDeleteEvent = async (eventId: string) => {
-    const res = await fetch(`/api/invitations/${invite.id}/events/${eventId}`, {
-      method: "DELETE",
-    });
-    if (res.ok) {
-      setInvite((prev) => ({
-        ...prev,
-        events: prev.events.filter((e) => e.id !== eventId),
-      }));
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/events/${eventId}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (handleAuthError(res.status)) return;
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        notify(json.error || "Could not remove event", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = {
+          ...prev,
+          events: prev.events.filter((e) => e.id !== eventId),
+        };
+        saveLocalDraft(next);
+        return next;
+      });
       notify("Event removed");
+    } catch {
+      notify("Network error while removing event", "err");
     }
   };
 
   const handleMoveEvent = async (idx: number, dir: -1 | 1) => {
-    const next = [...invite.events];
+    const nextEvents = [...invite.events];
     const target = idx + dir;
-    if (target < 0 || target >= next.length) return;
-    [next[idx], next[target]] = [next[target], next[idx]];
-    setInvite((prev) => ({ ...prev, events: next }));
+    if (target < 0 || target >= nextEvents.length) return;
+    [nextEvents[idx], nextEvents[target]] = [nextEvents[target], nextEvents[idx]];
+    setInvite((prev) => {
+      const next = { ...prev, events: nextEvents };
+      saveLocalDraft(next);
+      return next;
+    });
     await fetch(`/api/invitations/${invite.id}/events/reorder`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderedIds: next.map((e) => e.id) }),
+      credentials: "include",
+      body: JSON.stringify({ orderedIds: nextEvents.map((e) => e.id) }),
     });
     notify("Event order updated");
   };
 
   // Gallery CRUD
   const handleUploadGallery = async (file: File) => {
-    const uploaded = await uploadFile(file, "images");
-    if (!uploaded) return;
-    const res = await fetch(`/api/invitations/${invite.id}/media`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: uploaded.url, caption: newCaption }),
-    });
-    const json = await res.json();
-    if (res.ok) {
-      setInvite((prev) => ({ ...prev, media: [...prev.media, json.item] }));
+    try {
+      const uploaded = await uploadFile(file, "images");
+      if (!uploaded) return;
+      const res = await fetch(`/api/invitations/${invite.id}/media`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ url: uploaded.url, caption: newCaption }),
+      });
+      if (handleAuthError(res.status)) return;
+      const json = await res.json();
+      if (!res.ok) {
+        notify(json.error || "Could not add photo to gallery", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = { ...prev, media: [...prev.media, json.item] };
+        saveLocalDraft(next);
+        return next;
+      });
       setNewCaption("");
       notify("Photo added to gallery!");
+    } catch {
+      notify("Network error while uploading photo", "err");
     }
   };
 
   const handleDeleteMedia = async (mediaId: string) => {
-    const res = await fetch(
-      `/api/invitations/${invite.id}/media?mediaId=${encodeURIComponent(mediaId)}`,
-      { method: "DELETE" }
-    );
-    if (res.ok) {
-      setInvite((prev) => ({
-        ...prev,
-        media: prev.media.filter((m) => m.id !== mediaId),
-      }));
+    try {
+      const res = await fetch(
+        `/api/invitations/${invite.id}/media?mediaId=${encodeURIComponent(mediaId)}`,
+        { method: "DELETE", credentials: "include" }
+      );
+      if (handleAuthError(res.status)) return;
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        notify(json.error || "Could not delete photo", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = {
+          ...prev,
+          media: prev.media.filter((m) => m.id !== mediaId),
+        };
+        saveLocalDraft(next);
+        return next;
+      });
       notify("Photo removed");
+    } catch {
+      notify("Network error while deleting photo", "err");
     }
   };
 
   // Guests CRUD
   const handleAddGuest = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch(`/api/invitations/${invite.id}/guests`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(newGuest),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      notify(json.error || "Could not add guest", "err");
-      return;
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/guests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(newGuest),
+      });
+      if (handleAuthError(res.status)) return;
+      const json = await res.json();
+      if (!res.ok) {
+        notify(json.error || "Could not add guest", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = { ...prev, guests: [json.guest, ...prev.guests] };
+        saveLocalDraft(next);
+        return next;
+      });
+      setNewGuest({ name: "", phone: "", email: "", groupLabel: "Family", greeting: "" });
+      notify("Guest added with unique invite link!");
+    } catch {
+      notify("Network error while adding guest", "err");
     }
-    setInvite((prev) => ({ ...prev, guests: [json.guest, ...prev.guests] }));
-    setNewGuest({ name: "", phone: "", email: "", groupLabel: "Family", greeting: "" });
-    notify("Guest added with unique invite link!");
   };
 
   const handleDeleteGuest = async (guestId: string) => {
-    const res = await fetch(`/api/invitations/${invite.id}/guests/${guestId}`, {
-      method: "DELETE",
-    });
-    if (res.ok) {
-      setInvite((prev) => ({
-        ...prev,
-        guests: prev.guests.filter((g) => g.id !== guestId),
-      }));
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/guests/${guestId}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (handleAuthError(res.status)) return;
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        notify(json.error || "Could not remove guest", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = {
+          ...prev,
+          guests: prev.guests.filter((g) => g.id !== guestId),
+        };
+        saveLocalDraft(next);
+        return next;
+      });
       notify("Guest removed");
+    } catch {
+      notify("Network error while removing guest", "err");
     }
   };
 
   const handleImportCsv = async () => {
-    const res = await fetch(`/api/invitations/${invite.id}/guests/import`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ csv: csvText }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      notify(json.error || "Import failed", "err");
-      return;
+    try {
+      const res = await fetch(`/api/invitations/${invite.id}/guests/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ csv: csvText }),
+      });
+      if (handleAuthError(res.status)) return;
+      const json = await res.json();
+      if (!res.ok) {
+        notify(json.error || "Import failed", "err");
+        return;
+      }
+      setInvite((prev) => {
+        const next = { ...prev, guests: [...json.guests, ...prev.guests] };
+        saveLocalDraft(next);
+        return next;
+      });
+      setCsvText("");
+      setShowCsv(false);
+      notify(`Imported ${json.count} guests!`);
+    } catch {
+      notify("Network error while importing CSV", "err");
     }
-    setInvite((prev) => ({ ...prev, guests: [...json.guests, ...prev.guests] }));
-    setCsvText("");
-    setShowCsv(false);
-    notify(`Imported ${json.count} guests!`);
   };
 
   // Stats
@@ -708,20 +845,27 @@ export function DashboardClient({
                   {invite.heroImage && (
                     <img src={invite.heroImage} alt="Hero preview" className="h-24 w-20 rounded-xl object-cover border border-stone-200" />
                   )}
-                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-stone-300 px-4 py-2 text-xs font-semibold hover:bg-stone-50">
+                  <label className={`inline-flex items-center gap-2 rounded-full border border-stone-300 px-4 py-2 text-xs font-semibold transition ${uploadingHero ? "opacity-60 cursor-wait" : "cursor-pointer hover:bg-stone-50"}`}>
                     <Upload className="h-3.5 w-3.5" />
-                    Upload New Photo
+                    {uploadingHero ? "Uploading..." : "Upload New Photo"}
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={uploadingHero}
                       className="hidden"
                       onChange={async (e) => {
                         const file = e.target.files?.[0];
                         if (!file) return;
-                        const uploaded = await uploadFile(file, "images");
-                        if (uploaded) {
-                          setInvite((prev) => ({ ...prev, heroImage: uploaded.url }));
-                          await patchInvitation({ heroImage: uploaded.url }, "Hero photo updated!");
+                        setUploadingHero(true);
+                        try {
+                          const uploaded = await uploadFile(file, "images");
+                          if (uploaded) {
+                            setInvite((prev) => ({ ...prev, heroImage: uploaded.url }));
+                            await patchInvitation({ heroImage: uploaded.url }, "Hero photo updated!");
+                          }
+                        } finally {
+                          setUploadingHero(false);
+                          e.target.value = "";
                         }
                       }}
                     />
@@ -1073,16 +1217,24 @@ export function DashboardClient({
                     onChange={(e) => setNewCaption(e.target.value)}
                     className="rounded-full border border-stone-200 px-4 py-2 text-xs"
                   />
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-lavender-700 px-4 py-2 text-xs font-semibold text-white hover:bg-lavender-900">
+                  <label className={`inline-flex items-center gap-1.5 rounded-full bg-lavender-700 px-4 py-2 text-xs font-semibold text-white transition ${uploadingGallery ? "opacity-60 cursor-wait" : "cursor-pointer hover:bg-lavender-900"}`}>
                     <Upload className="h-3.5 w-3.5" />
-                    Upload Photo
+                    {uploadingGallery ? "Uploading..." : "Upload Photo"}
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={uploadingGallery}
                       className="hidden"
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const file = e.target.files?.[0];
-                        if (file) handleUploadGallery(file);
+                        if (!file) return;
+                        setUploadingGallery(true);
+                        try {
+                          await handleUploadGallery(file);
+                        } finally {
+                          setUploadingGallery(false);
+                          e.target.value = "";
+                        }
                       }}
                     />
                   </label>

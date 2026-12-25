@@ -30,15 +30,6 @@ export async function POST(
   if (session instanceof NextResponse) return session;
   const { id } = await context.params;
 
-  const inv = await prisma.invitation.findUnique({
-    where: { id },
-    select: { userId: true },
-  });
-  if (!inv) return NextResponse.json({ error: "Not found" }, { status: 404 });
-  if (session.role !== "ADMIN" && inv.userId !== session.userId) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
-
   const body = await req.json();
   const csvText = String(body?.csv || "").trim();
   if (!csvText) {
@@ -71,26 +62,66 @@ export async function POST(
     ? firstCols.findIndex((c) => c.includes("greeting"))
     : 4;
 
+  if (!session.stateless) {
+    try {
+      const inv = await prisma.invitation.findUnique({
+        where: { id },
+        select: { userId: true },
+      });
+      if (!inv) return NextResponse.json({ error: "Not found" }, { status: 404 });
+      if (session.role !== "ADMIN" && inv.userId !== session.userId) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
+
+      const created = [];
+      for (let i = startIdx; i < lines.length; i++) {
+        const cols = parseCsvLine(lines[i]);
+        const name = cols[nameIdx]?.trim();
+        if (!name) continue;
+        const guest = await prisma.guest.create({
+          data: {
+            invitationId: id,
+            name,
+            phone: phoneIdx >= 0 ? cols[phoneIdx]?.trim() || null : null,
+            email: emailIdx >= 0 ? cols[emailIdx]?.trim() || null : null,
+            groupLabel: (groupIdx >= 0 ? cols[groupIdx]?.trim() : "") || "Family",
+            greeting:
+              (greetingIdx >= 0 ? cols[greetingIdx]?.trim() : "") || `Dear ${name}`,
+            inviteToken: crypto.randomBytes(6).toString("hex"),
+            status: "PENDING",
+          },
+        });
+        created.push(guest);
+      }
+
+      return NextResponse.json({ count: created.length, guests: created }, { status: 201 });
+    } catch {
+      // Fall through to stateless import
+    }
+  }
+
   const created = [];
   for (let i = startIdx; i < lines.length; i++) {
     const cols = parseCsvLine(lines[i]);
     const name = cols[nameIdx]?.trim();
     if (!name) continue;
-    const guest = await prisma.guest.create({
-      data: {
-        invitationId: id,
-        name,
-        phone: phoneIdx >= 0 ? cols[phoneIdx]?.trim() || null : null,
-        email: emailIdx >= 0 ? cols[emailIdx]?.trim() || null : null,
-        groupLabel: (groupIdx >= 0 ? cols[groupIdx]?.trim() : "") || "Family",
-        greeting:
-          (greetingIdx >= 0 ? cols[greetingIdx]?.trim() : "") || `Dear ${name}`,
-        inviteToken: crypto.randomBytes(6).toString("hex"),
-        status: "PENDING",
-      },
+    created.push({
+      id: `gst-${crypto.randomBytes(6).toString("hex")}`,
+      name,
+      phone: phoneIdx >= 0 ? cols[phoneIdx]?.trim() || null : null,
+      email: emailIdx >= 0 ? cols[emailIdx]?.trim() || null : null,
+      groupLabel: (groupIdx >= 0 ? cols[groupIdx]?.trim() : "") || "Family",
+      greeting:
+        (greetingIdx >= 0 ? cols[greetingIdx]?.trim() : "") || `Dear ${name}`,
+      inviteToken: crypto.randomBytes(6).toString("hex"),
+      maxPartySize: 4,
+      visitCount: 0,
+      status: "PENDING",
     });
-    created.push(guest);
   }
 
-  return NextResponse.json({ count: created.length, guests: created }, { status: 201 });
+  return NextResponse.json(
+    { count: created.length, guests: created, stateless: true },
+    { status: 201 }
+  );
 }

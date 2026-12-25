@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { requireSession } from "@/lib/auth";
 import { invitationUpdateSchema } from "@/lib/validation";
 import { slugify } from "@/lib/utils";
+import { getMasterTemplates } from "@/lib/master-data";
 
 async function checkAccess(invitationId: string, userId: string, role: string) {
   const invite = await prisma.invitation.findUnique({
@@ -41,11 +42,35 @@ export async function PATCH(
   const session = await requireSession();
   if (session instanceof NextResponse) return session;
   const { id } = await context.params;
+
+  const body = await req.json();
+
+  // Stateless / Vercel fallback: echo validated changes so client state & localStorage save cleanly
+  if (session.stateless) {
+    const parsed = invitationUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid update payload" },
+        { status: 400 }
+      );
+    }
+    const patch: Record<string, unknown> = { ...parsed.data };
+    if (parsed.data.templateSlug) {
+      const tpl = getMasterTemplates().find((t) => t.slug === parsed.data.templateSlug);
+      if (tpl) {
+        patch.template = { id: tpl.id, slug: tpl.slug, name: tpl.name };
+      }
+    }
+    if (typeof parsed.data.slug === "string") {
+      patch.slug = slugify(parsed.data.slug);
+    }
+    return NextResponse.json({ stateless: true, patch });
+  }
+
   const { invite, error } = await checkAccess(id, session.userId, session.role);
   if (error || !invite) return error!;
 
   try {
-    const body = await req.json();
     const parsed = invitationUpdateSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -157,6 +182,7 @@ export async function DELETE(
   const session = await requireSession();
   if (session instanceof NextResponse) return session;
   const { id } = await context.params;
+  if (session.stateless) return NextResponse.json({ ok: true, stateless: true });
   const { invite, error } = await checkAccess(id, session.userId, session.role);
   if (error || !invite) return error!;
 
