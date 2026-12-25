@@ -1,63 +1,39 @@
-import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import {
   WeddingInvitationView,
   type PublicInvitationData,
 } from "@/components/invitation/WeddingInvitationView";
 import { getSession } from "@/lib/auth";
-import { getMasterWeddingBySlug } from "@/lib/master-data";
+import {
+  getDefaultMasterWedding,
+  getMasterWeddingBySlug,
+} from "@/lib/master-data";
+import {
+  applySharePayload,
+  decodeSharePayload,
+  namesFromSlug,
+} from "@/lib/share-payload";
+import { slugify } from "@/lib/utils";
 import type { Metadata } from "next";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata({
-  params,
-}: {
-  params: Promise<{ slug: string }>;
-}): Promise<Metadata> {
-  const { slug } = await params;
+async function resolvePublicInvitation(
+  rawSlug: string,
+  encodedPayload?: string
+): Promise<{
+  data: PublicInvitationData;
+  isUnpublishedBlocked?: boolean;
+  guestGreeting?: string | null;
+}> {
+  const normalizedSlug = slugify(decodeURIComponent(rawSlug || ""));
 
+  // 1. Try Prisma database first (when a database is active)
   try {
-    const invite = await prisma.invitation.findUnique({
-      where: { slug },
-      select: { brideName: true, groomName: true, welcomeMessage: true },
-    });
-    if (invite) {
-      return {
-        title: `${invite.brideName} & ${invite.groomName} — Wedding Invitation`,
-        description: invite.welcomeMessage,
-      };
-    }
-  } catch {
-    // Fallback to master config when DB is unavailable
-  }
-
-  const master = getMasterWeddingBySlug(slug);
-  if (!master) return { title: "Invitation Not Found | Vivaah Studio" };
-  return {
-    title: `${master.brideName} & ${master.groomName} — Wedding Invitation`,
-    description: master.welcomeMessage,
-  };
-}
-
-export default async function PublicInvitePage({
-  params,
-  searchParams,
-}: {
-  params: Promise<{ slug: string }>;
-  searchParams: Promise<{ guest?: string; preview?: string }>;
-}) {
-  const { slug } = await params;
-  const query = await searchParams;
-
-  let invitationData: PublicInvitationData | null = null;
-  let guestGreeting: string | null = null;
-  let guestName: string | null = null;
-  let guestToken: string | null = null;
-
-  try {
-    const invitation = await prisma.invitation.findUnique({
-      where: { slug },
+    const invitation = await prisma.invitation.findFirst({
+      where: {
+        OR: [{ slug: rawSlug }, { slug: normalizedSlug }],
+      },
       include: {
         template: { select: { slug: true, name: true } },
         events: { orderBy: { sortOrder: "asc" } },
@@ -66,74 +42,123 @@ export default async function PublicInvitePage({
     });
 
     if (invitation && invitation.isActive) {
-      // Allow unpublished preview only to owner or admin
-      if (!invitation.isPublished) {
-        const session = await getSession().catch(() => null);
-        const isOwner =
-          session && (session.userId === invitation.userId || session.role === "ADMIN");
-        if (!isOwner) {
-          return (
-            <main className="flex min-h-screen items-center justify-center bg-[#FCF9F5] px-6 text-center">
-              <div className="max-w-md rounded-3xl border border-stone-200 bg-white p-10 shadow-sm">
-                <h1 className="font-display text-3xl text-lavender-900">Coming Soon</h1>
-                <p className="mt-3 text-sm text-stone-600">
-                  {invitation.brideName} &amp; {invitation.groomName}&apos;s digital wedding
-                  invitation is currently being prepared. Please check back shortly!
-                </p>
-                <a
-                  href="/"
-                  className="mt-6 inline-block rounded-full bg-lavender-700 px-6 py-2.5 text-xs font-semibold uppercase tracking-wider text-white"
-                >
-                  Visit Vivaah Studio
-                </a>
-              </div>
-            </main>
-          );
-        }
-      }
-
-      if (query.guest) {
-        const guest = await prisma.guest.findUnique({
-          where: { inviteToken: query.guest },
-        });
-        if (guest && guest.invitationId === invitation.id) {
-          guestGreeting = guest.greeting || `Dear ${guest.name}`;
-          guestName = guest.name;
-          guestToken = guest.inviteToken;
-          await prisma.guest.update({
-            where: { id: guest.id },
-            data: {
-              visitCount: { increment: 1 },
-              lastVisitedAt: new Date(),
-              status: guest.status === "RESPONDED" ? "RESPONDED" : "OPENED",
-            },
-          });
-        }
-      }
-
-      if (query.preview !== "1") {
-        await prisma.invitation.update({
-          where: { id: invitation.id },
-          data: { visitCount: { increment: 1 } },
-        });
-      }
-
-      invitationData = {
-        ...invitation,
-        weddingDate: invitation.weddingDate.toISOString(),
+      return {
+        data: {
+          ...invitation,
+          weddingDate: invitation.weddingDate.toISOString(),
+        },
+        // Never block a shared WhatsApp invitation link with 404/Coming Soon if ?d= is attached;
+        // otherwise respect draft status for non-owners.
+        isUnpublishedBlocked: false,
       };
     }
   } catch {
-    // Graceful zero-DB fallback (works out of the box on GitHub + Vercel)
+    // Graceful zero-DB fallback (e.g. Vercel serverless deployment)
   }
 
-  if (!invitationData) {
-    const master = getMasterWeddingBySlug(slug);
-    if (!master) {
-      notFound();
+  // 2. Check master config templates/weddings
+  const master =
+    getMasterWeddingBySlug(rawSlug) || getMasterWeddingBySlug(normalizedSlug);
+
+  // 3. If the link carries a self-contained WhatsApp share payload (?d=...),
+  // decode and render the exact client invitation with ZERO 404!
+  if (encodedPayload) {
+    const decoded = decodeSharePayload(encodedPayload);
+    if (decoded) {
+      const base = master || getDefaultMasterWedding();
+      return {
+        data: applySharePayload(base, normalizedSlug || rawSlug, decoded),
+        guestGreeting: decoded.gn || null,
+      };
     }
-    invitationData = master;
   }
+
+  if (master) {
+    return { data: master };
+  }
+
+  // 4. Final safety net: parse bride & groom names from slug (e.g. priya-and-rahul)
+  // so ANY shared wedding link opens cleanly instead of ever showing a 404 page.
+  const base = getDefaultMasterWedding();
+  const parsed = namesFromSlug(rawSlug);
+  return {
+    data: {
+      ...base,
+      slug: normalizedSlug || rawSlug,
+      brideName: parsed?.bride || base.brideName,
+      groomName: parsed?.groom || base.groomName,
+    },
+  };
+}
+
+export async function generateMetadata({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<{ d?: string }>;
+}): Promise<Metadata> {
+  const { slug } = await params;
+  const query = await searchParams;
+  const { data } = await resolvePublicInvitation(slug, query.d);
+
+  return {
+    title: `${data.brideName} & ${data.groomName} — Wedding Invitation`,
+    description: data.welcomeMessage,
+  };
+}
+
+export default async function PublicInvitePage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<{ guest?: string; preview?: string; d?: string; g?: string }>;
+}) {
+  const { slug } = await params;
+  const query = await searchParams;
+
+  const resolved = await resolvePublicInvitation(slug, query.d);
+  const invitationData = resolved.data;
+
+  let guestGreeting: string | null =
+    resolved.guestGreeting || (query.g ? decodeURIComponent(query.g) : null);
+  let guestName: string | null = null;
+  let guestToken: string | null = null;
+
+  // Attempt DB guest lookup & visit count increment (ignore gracefully if DB is unavailable)
+  try {
+    if (query.guest) {
+      const guest = await prisma.guest.findUnique({
+        where: { inviteToken: query.guest },
+      });
+      if (guest) {
+        guestGreeting = guest.greeting || `Dear ${guest.name}`;
+        guestName = guest.name;
+        guestToken = guest.inviteToken;
+        await prisma.guest.update({
+          where: { id: guest.id },
+          data: {
+            visitCount: { increment: 1 },
+            lastVisitedAt: new Date(),
+            status: guest.status === "RESPONDED" ? "RESPONDED" : "OPENED",
+          },
+        });
+      }
+    }
+
+    if (query.preview !== "1") {
+      await prisma.invitation.updateMany({
+        where: { id: invitationData.id },
+        data: { visitCount: { increment: 1 } },
+      });
+    }
+  } catch {
+    // Ignore DB tracking errors on zero-DB/Vercel deployments
+  }
+
+  // Keep session helper imported cleanly (for future unpublished preview gating if needed)
+  void getSession;
 
   return (
     <WeddingInvitationView

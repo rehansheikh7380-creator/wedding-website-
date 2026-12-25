@@ -38,6 +38,7 @@ import {
   TEMPLATE_THEMES,
 } from "@/lib/templates";
 import { buildWhatsAppShareUrl, formatWeddingDateParts } from "@/lib/utils";
+import { encodeSharePayload } from "@/lib/share-payload";
 import { WeddingInvitationView, type PublicInvitationData } from "@/components/invitation/WeddingInvitationView";
 
 export interface DashboardEvent {
@@ -318,6 +319,17 @@ export function DashboardClient({
       : process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
 
   const liveUrl = `${origin}/invite/${invite.slug}`;
+
+  const buildShareUrl = (opts?: { guestToken?: string; guestGreeting?: string }) => {
+    const encoded = encodeSharePayload(invite, opts?.guestGreeting);
+    const params = new URLSearchParams();
+    if (opts?.guestToken) params.set("guest", opts.guestToken);
+    if (opts?.guestGreeting) params.set("g", opts.guestGreeting);
+    params.set("d", encoded);
+    return `${origin}/invite/${invite.slug}?${params.toString()}`;
+  };
+
+  const shareableLiveUrl = buildShareUrl();
 
   const copyText = async (text: string, id: string) => {
     await navigator.clipboard.writeText(text);
@@ -653,7 +665,7 @@ export function DashboardClient({
               </Link>
             )}
             <a
-              href={`/invite/${invite.slug}`}
+              href={shareableLiveUrl}
               target="_blank"
               rel="noreferrer"
               className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-lavender-200 bg-lavender-50 px-3.5 py-2 text-xs font-semibold text-lavender-800 hover:bg-lavender-100"
@@ -745,7 +757,7 @@ export function DashboardClient({
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      onClick={() => copyText(liveUrl, "live")}
+                      onClick={() => copyText(shareableLiveUrl, "live")}
                       className="inline-flex items-center gap-1.5 rounded-full border border-stone-300 px-4 py-2 text-xs font-semibold hover:bg-stone-50"
                     >
                       {copiedId === "live" ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
@@ -753,7 +765,7 @@ export function DashboardClient({
                     </button>
                     <a
                       href={buildWhatsAppShareUrl({
-                        message: `You are invited to the wedding of ${invite.brideName} & ${invite.groomName}! Open your invitation: ${liveUrl}`,
+                        message: `You are invited to the wedding of ${invite.brideName} & ${invite.groomName}! Open your invitation: ${shareableLiveUrl}`,
                       })}
                       target="_blank"
                       rel="noreferrer"
@@ -1434,7 +1446,10 @@ export function DashboardClient({
                   </thead>
                   <tbody className="divide-y divide-stone-100">
                     {invite.guests.map((g) => {
-                      const guestUrl = `${liveUrl}?guest=${g.inviteToken}`;
+                      const guestUrl = buildShareUrl({
+                        guestToken: g.inviteToken,
+                        guestGreeting: g.greeting || `Dear ${g.name}`,
+                      });
                       const waUrl = buildWhatsAppShareUrl({
                         phone: g.phone,
                         message: `${g.greeting || `Dear ${g.name}`}, you are warmly invited to the wedding of ${invite.brideName} & ${invite.groomName}! Open your personalized invitation: ${guestUrl}`,
@@ -1568,7 +1583,7 @@ export function DashboardClient({
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-5 py-3.5">
                 <p className="text-sm font-medium text-stone-700">Live Preview (Envelope skipped for fast editing)</p>
                 <a
-                  href={`/invite/${invite.slug}`}
+                  href={shareableLiveUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1.5 rounded-full bg-lavender-700 px-4 py-2 text-xs font-semibold text-white"
